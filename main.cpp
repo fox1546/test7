@@ -5,6 +5,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <wincrypt.h>
 #include <iostream>
 #include <vector>
 #include <string>
@@ -16,6 +17,7 @@
 #include <process.h>
 
 #pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "advapi32.lib")
 
 #define DEFAULT_PORT 8000
 #define BUFFER_SIZE 4096
