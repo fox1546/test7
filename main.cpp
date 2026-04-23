@@ -238,9 +238,88 @@ private:
         return response.str();
     }
 
+    bool caseInsensitiveContains(const std::string& str, const std::string& search) {
+        if (search.size() > str.size()) return false;
+        
+        for (size_t i = 0; i <= str.size() - search.size(); ++i) {
+            bool match = true;
+            for (size_t j = 0; j < search.size(); ++j) {
+                char c1 = (str[i + j] >= 'A' && str[i + j] <= 'Z') ? (str[i + j] + 32) : str[i + j];
+                char c2 = (search[j] >= 'A' && search[j] <= 'Z') ? (search[j] + 32) : search[j];
+                if (c1 != c2) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return true;
+        }
+        return false;
+    }
+
+    bool containsToken(const std::string& headerValue, const std::string& token) {
+        size_t pos = 0;
+        while (pos < headerValue.size()) {
+            while (pos < headerValue.size() && (headerValue[pos] == ' ' || headerValue[pos] == '\t' || headerValue[pos] == ',')) {
+                pos++;
+            }
+            size_t start = pos;
+            while (pos < headerValue.size() && headerValue[pos] != ' ' && headerValue[pos] != '\t' && headerValue[pos] != ',') {
+                pos++;
+            }
+            if (start < pos) {
+                std::string currentToken = headerValue.substr(start, pos - start);
+                if (caseInsensitiveContains(currentToken, token)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    std::string getHeaderValue(const std::string& request, const std::string& headerName) {
+        size_t headerPos = 0;
+        while (headerPos < request.size()) {
+            size_t lineEnd = request.find("\r\n", headerPos);
+            if (lineEnd == std::string::npos) break;
+            if (lineEnd == headerPos) break;
+            
+            std::string line = request.substr(headerPos, lineEnd - headerPos);
+            size_t colonPos = line.find(':');
+            if (colonPos != std::string::npos) {
+                std::string name = line.substr(0, colonPos);
+                if (caseInsensitiveContains(name, headerName)) {
+                    size_t valueStart = colonPos + 1;
+                    while (valueStart < line.size() && (line[valueStart] == ' ' || line[valueStart] == '\t')) {
+                        valueStart++;
+                    }
+                    return line.substr(valueStart);
+                }
+            }
+            headerPos = lineEnd + 2;
+        }
+        return "";
+    }
+
     bool isWebSocketUpgrade(const std::string& request) {
-        return request.find("Upgrade: websocket") != std::string::npos ||
-               request.find("Upgrade: WebSocket") != std::string::npos;
+        std::string upgradeHeader = getHeaderValue(request, "Upgrade");
+        bool hasUpgradeHeader = caseInsensitiveContains(upgradeHeader, "websocket");
+        
+        std::string connectionHeader = getHeaderValue(request, "Connection");
+        bool hasConnectionHeader = containsToken(connectionHeader, "upgrade");
+        
+        std::string keyHeader = getHeaderValue(request, "Sec-WebSocket-Key");
+        bool hasKey = !keyHeader.empty();
+        
+        std::cout << "\n=== Checking WebSocket Upgrade ===\n";
+        std::cout << "Upgrade header: [" << upgradeHeader << "]\n";
+        std::cout << "Connection header: [" << connectionHeader << "]\n";
+        std::cout << "Sec-WebSocket-Key header: [" << keyHeader << "]\n";
+        std::cout << "Has Upgrade: " << (hasUpgradeHeader ? "Yes" : "No") << "\n";
+        std::cout << "Has Connection Upgrade: " << (hasConnectionHeader ? "Yes" : "No") << "\n";
+        std::cout << "Has Key: " << (hasKey ? "Yes" : "No") << "\n";
+        std::cout << "================================\n\n";
+        
+        return hasUpgradeHeader && hasConnectionHeader && hasKey;
     }
 
     std::string computeWebSocketAccept(const std::string& key) {
@@ -248,17 +327,23 @@ private:
         
         HCRYPTPROV hProv = 0;
         if (!CryptAcquireContextA(&hProv, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
+            DWORD err = GetLastError();
+            std::cerr << "CryptAcquireContext failed: " << err << "\n";
             return "";
         }
 
         HCRYPTHASH hHash = 0;
         if (!CryptCreateHash(hProv, CALG_SHA1, 0, 0, &hHash)) {
+            DWORD err = GetLastError();
+            std::cerr << "CryptCreateHash failed: " << err << "\n";
             CryptReleaseContext(hProv, 0);
             return "";
         }
 
         if (!CryptHashData(hHash, reinterpret_cast<const BYTE*>(combined.c_str()), 
                            static_cast<DWORD>(combined.length()), 0)) {
+            DWORD err = GetLastError();
+            std::cerr << "CryptHashData failed: " << err << "\n";
             CryptDestroyHash(hHash);
             CryptReleaseContext(hProv, 0);
             return "";
@@ -267,6 +352,8 @@ private:
         DWORD hashLen = 20;
         BYTE hashVal[20];
         if (!CryptGetHashParam(hHash, HP_HASHVAL, hashVal, &hashLen, 0)) {
+            DWORD err = GetLastError();
+            std::cerr << "CryptGetHashParam failed: " << err << "\n";
             CryptDestroyHash(hHash);
             CryptReleaseContext(hProv, 0);
             return "";
@@ -275,39 +362,67 @@ private:
         CryptDestroyHash(hHash);
         CryptReleaseContext(hProv, 0);
 
-        static const char* base64Chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        std::string result;
-        int i = 0;
-        while (i < 20) {
-            uint32_t octetA = (i < 20) ? hashVal[i++] : 0;
-            uint32_t octetB = (i < 20) ? hashVal[i++] : 0;
-            uint32_t octetC = (i < 20) ? hashVal[i++] : 0;
-
-            uint32_t combinedVal = (octetA << 16) | (octetB << 8) | octetC;
-
-            result += base64Chars[(combinedVal >> 18) & 0x3F];
-            result += base64Chars[(combinedVal >> 12) & 0x3F];
-            result += base64Chars[(combinedVal >> 6) & 0x3F];
-            result += base64Chars[combinedVal & 0x3F];
+        DWORD base64Len = 0;
+        if (!CryptBinaryToStringA(hashVal, 20, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, NULL, &base64Len)) {
+            DWORD err = GetLastError();
+            std::cerr << "CryptBinaryToString (size) failed: " << err << "\n";
+            return "";
         }
 
+        std::vector<char> base64Buffer(base64Len);
+        if (!CryptBinaryToStringA(hashVal, 20, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, &base64Buffer[0], &base64Len)) {
+            DWORD err = GetLastError();
+            std::cerr << "CryptBinaryToString failed: " << err << "\n";
+            return "";
+        }
+
+        std::string result(&base64Buffer[0]);
+        
+        size_t newLinePos = result.find('\n');
+        if (newLinePos != std::string::npos) {
+            result = result.substr(0, newLinePos);
+        }
+        size_t crPos = result.find('\r');
+        if (crPos != std::string::npos) {
+            result = result.substr(0, crPos);
+        }
+
+        std::cout << "WebSocket Accept: " << result << "\n";
         return result;
     }
 
+    std::string trim(const std::string& str) {
+        size_t start = 0;
+        while (start < str.size() && (str[start] == ' ' || str[start] == '\t')) {
+            start++;
+        }
+        size_t end = str.size();
+        while (end > start && (str[end - 1] == ' ' || str[end - 1] == '\t')) {
+            end--;
+        }
+        return str.substr(start, end - start);
+    }
+
     std::string buildWebSocketHandshake(const std::string& request) {
-        size_t keyPos = request.find("Sec-WebSocket-Key: ");
-        if (keyPos == std::string::npos) {
+        std::cout << "\n=== WebSocket Handshake Request ===\n";
+        std::cout << request.substr(0, request.find("\r\n\r\n")) << "\n";
+        std::cout << "===================================\n\n";
+
+        std::string key = getHeaderValue(request, "Sec-WebSocket-Key");
+        key = trim(key);
+        
+        if (key.empty()) {
+            std::cerr << "Error: Sec-WebSocket-Key header not found or empty\n";
             return "";
         }
+        
+        std::cout << "Extracted Sec-WebSocket-Key: [" << key << "]\n";
 
-        keyPos += 19;
-        size_t keyEnd = request.find("\r\n", keyPos);
-        if (keyEnd == std::string::npos) {
-            return "";
-        }
-
-        std::string key = request.substr(keyPos, keyEnd - keyPos);
         std::string acceptKey = computeWebSocketAccept(key);
+        if (acceptKey.empty()) {
+            std::cerr << "Error: Failed to compute WebSocket Accept key\n";
+            return "";
+        }
 
         std::stringstream response;
         response << "HTTP/1.1 101 Switching Protocols\r\n";
@@ -315,6 +430,10 @@ private:
         response << "Connection: Upgrade\r\n";
         response << "Sec-WebSocket-Accept: " << acceptKey << "\r\n";
         response << "\r\n";
+
+        std::cout << "WebSocket Handshake Response:\n";
+        std::cout << response.str();
+        std::cout << "===================================\n\n";
 
         return response.str();
     }
