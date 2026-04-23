@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta http-equiv="X-UA-Compatible" content="IE=edge">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>共享画布</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Microsoft YaHei', Arial, sans-serif;
+            background-color: #f5f5f5;
+            padding: 20px;
+        }
+
+        .container {
+            max-width: 900px;
+            margin: 0 auto;
+        }
+
+        h1 {
+            text-align: center;
+            color: #333;
+            margin-bottom: 20px;
+        }
+
+        .toolbar {
+            background-color: #fff;
+            padding: 15px 20px;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+            margin-bottom: 15px;
+            display: flex;
+            align-items: center;
+            gap: 20px;
+            flex-wrap: wrap;
+        }
+
+        .tool-group {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        label {
+            font-size: 14px;
+            color: #555;
+        }
+
+        input[type="range"] {
+            width: 100px;
+        }
+
+        input[type="color"] {
+            width: 40px;
+            height: 30px;
+            border: none;
+            cursor: pointer;
+            border-radius: 4px;
+        }
+
+        button {
+            padding: 8px 20px;
+            background-color: #4CAF50;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 14px;
+            transition: background-color 0.3s;
+        }
+
+        button:hover {
+            background-color: #45a049;
+        }
+
+        button.clear-btn {
+            background-color: #f44336;
+        }
+
+        button.clear-btn:hover {
+            background-color: #da190b;
+        }
+
+        .canvas-container {
+            background-color: #fff;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+            padding: 10px;
+            display: flex;
+            justify-content: center;
+        }
+
+        #canvas {
+            border: 2px solid #ddd;
+            border-radius: 4px;
+            cursor: crosshair;
+            background-color: white;
+        }
+
+        .status {
+            margin-top: 15px;
+            text-align: center;
+            color: #666;
+            font-size: 14px;
+        }
+
+        .status.connected {
+            color: #4CAF50;
+        }
+
+        .status.disconnected {
+            color: #f44336;
+        }
+
+        .size-value {
+            min-width: 30px;
+            text-align: center;
+            font-weight: bold;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>共享画布</h1>
+        
+        <div class="toolbar">
+            <div class="tool-group">
+                <label for="lineWidth">画笔宽度:</label>
+                <input type="range" id="lineWidth" min="1" max="50" value="5">
+                <span class="size-value" id="sizeValue">5</span>
+            </div>
+
+            <div class="tool-group">
+                <label for="colorPicker">颜色:</label>
+                <input type="color" id="colorPicker" value="#000000">
+            </div>
+
+            <div class="tool-group">
+                <button class="clear-btn" id="clearBtn">清空画布</button>
+            </div>
+        </div>
+
+        <div class="canvas-container">
+            <canvas id="canvas" width="800" height="600"></canvas>
+        </div>
+
+        <div class="status" id="status">正在连接服务器...</div>
+    </div>
+
+    <script>
+        (function() {
+            var canvas = document.getElementById('canvas');
+            var ctx = canvas.getContext('2d');
+            var lineWidthInput = document.getElementById('lineWidth');
+            var sizeValue = document.getElementById('sizeValue');
+            var colorPicker = document.getElementById('colorPicker');
+            var clearBtn = document.getElementById('clearBtn');
+            var statusDiv = document.getElementById('status');
+
+            var isDrawing = false;
+            var lastX = 0;
+            var lastY = 0;
+            var ws = null;
+            var reconnectAttempts = 0;
+            var maxReconnectAttempts = 5;
+            var reconnectDelay = 2000;
+
+            function getLineWidth() {
+                return parseInt(lineWidthInput.value, 10);
+            }
+
+            function hexToRgb(hex) {
+                var result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+                return result ? {
+                    r: parseInt(result[1], 16),
+                    g: parseInt(result[2], 16),
+                    b: parseInt(result[3], 16)
+                } : null;
+            }
+
+            function rgbToHex(r, g, b) {
+                return '#' + ((1 << 24) + (r << 16) + (g << 8) + b).toString(16).slice(1);
+            }
+
+            function getColorInt(hex) {
+                var rgb = hexToRgb(hex);
+                if (!rgb) return 0;
+                return (rgb.r << 16) | (rgb.g << 8) | rgb.b;
+            }
+
+            function intToRgb(colorInt) {
+                var r = (colorInt >> 16) & 0xFF;
+                var g = (colorInt >> 8) & 0xFF;
+                var b = colorInt & 0xFF;
+                return { r: r, g: g, b: b };
+            }
+
+            function intToHex(colorInt) {
+                var rgb = intToRgb(colorInt);
+                return rgbToHex(rgb.r, rgb.g, rgb.b);
+            }
+
+            function drawPoint(x, y, width, colorInt) {
+                var rgb = intToRgb(colorInt);
+                ctx.beginPath();
+                ctx.arc(x, y, width / 2, 0, Math.PI * 2);
+                ctx.fillStyle = 'rgb(' + rgb.r + ',' + rgb.g + ',' + rgb.b + ')';
+                ctx.fill();
+            }
+
+            function drawLine(x1, y1, x2, y2, width, colorInt) {
+                var rgb = intToRgb(colorInt);
+                ctx.beginPath();
+                ctx.moveTo(x1, y1);
+                ctx.lineTo(x2, y2);
+                ctx.strokeStyle = 'rgb(' + rgb.r + ',' + rgb.g + ',' + rgb.b + ')';
+                ctx.lineWidth = width;
+                ctx.lineCap = 'round';
+                ctx.lineJoin = 'round';
+                ctx.stroke();
+            }
+
+            function clearCanvas() {
+                ctx.fillStyle = 'white';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+            }
+
+            function updateStatus(connected) {
+                if (connected) {
+                    statusDiv.textContent = '已连接到服务器，所有用户共享画布';
+                    statusDiv.className = 'status connected';
+                } else {
+                    statusDiv.textContent = '已断开连接，正在尝试重新连接...';
+                    statusDiv.className = 'status disconnected';
+                }
+            }
+
+            function sendDrawMessage(x, y) {
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    var message = JSON.stringify({
+                        type: 'draw',
+                        x: Math.round(x),
+                        y: Math.round(y),
+                        width: getLineWidth(),
+                        color: getColorInt(colorPicker.value)
+                    });
+                    ws.send(message);
+                }
+            }
+
+            function sendClearMessage() {
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    var message = JSON.stringify({
+                        type: 'clear'
+                    });
+                    ws.send(message);
+                }
+            }
+
+            function handleMessage(event) {
+                try {
+                    var data = JSON.parse(event.data);
+                    
+                    if (data.type === 'history') {
+                        clearCanvas();
+                        if (data.points && data.points.length > 0) {
+                            for (var i = 0; i < data.points.length; i++) {
+                                var point = data.points[i];
+                                drawPoint(point.x, point.y, point.width, point.color);
+                            }
+                        }
+                    } else if (data.type === 'draw') {
+                        drawPoint(data.x, data.y, data.width, data.color);
+                    } else if (data.type === 'clear') {
+                        clearCanvas();
+                    }
+                } catch (e) {
+                    console.error('Message parse error:', e);
+                }
+            }
+
+            function connectWebSocket() {
+                var protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+                var host = window.location.host;
+                var wsUrl = protocol + '//' + host + window.location.pathname;
+                
+                try {
+                    ws = new WebSocket(wsUrl);
+                    
+                    ws.onopen = function() {
+                        console.log('WebSocket connected');
+                        updateStatus(true);
+                        reconnectAttempts = 0;
+                    };
+
+                    ws.onmessage = handleMessage;
+
+                    ws.onclose = function(event) {
+                        console.log('WebSocket disconnected', event);
+                        updateStatus(false);
+                        
+                        if (reconnectAttempts < maxReconnectAttempts) {
+                            reconnectAttempts++;
+                            console.log('Attempting to reconnect... (' + reconnectAttempts + '/' + maxReconnectAttempts + ')');
+                            setTimeout(connectWebSocket, reconnectDelay);
+                        } else {
+                            statusDiv.textContent = '连接失败，请刷新页面重试';
+                            statusDiv.className = 'status disconnected';
+                        }
+                    };
+
+                    ws.onerror = function(error) {
+                        console.error('WebSocket error:', error);
+                    };
+                } catch (e) {
+                    console.error('WebSocket connection error:', e);
+                    updateStatus(false);
+                }
+            }
+
+            function getMousePos(e) {
+                var rect = canvas.getBoundingClientRect();
+                var scaleX = canvas.width / rect.width;
+                var scaleY = canvas.height / rect.height;
+                
+                if (e.touches) {
+                    return {
+                        x: (e.touches[0].clientX - rect.left) * scaleX,
+                        y: (e.touches[0].clientY - rect.top) * scaleY
+                    };
+                }
+                
+                return {
+                    x: (e.clientX - rect.left) * scaleX,
+                    y: (e.clientY - rect.top) * scaleY
+                };
+            }
+
+            function startDrawing(e) {
+                isDrawing = true;
+                var pos = getMousePos(e);
+                lastX = pos.x;
+                lastY = pos.y;
+                drawPoint(lastX, lastY, getLineWidth(), getColorInt(colorPicker.value));
+                sendDrawMessage(lastX, lastY);
+            }
+
+            function draw(e) {
+                if (!isDrawing) return;
+                
+                var pos = getMousePos(e);
+                drawLine(lastX, lastY, pos.x, pos.y, getLineWidth(), getColorInt(colorPicker.value));
+                sendDrawMessage(pos.x, pos.y);
+                
+                lastX = pos.x;
+                lastY = pos.y;
+            }
+
+            function stopDrawing() {
+                isDrawing = false;
+            }
+
+            lineWidthInput.addEventListener('input', function() {
+                sizeValue.textContent = lineWidthInput.value;
+            });
+
+            clearBtn.addEventListener('click', function() {
+                if (confirm('确定要清空画布吗？这会影响所有用户。')) {
+                    clearCanvas();
+                    sendClearMessage();
+                }
+            });
+
+            canvas.addEventListener('mousedown', startDrawing);
+            canvas.addEventListener('mousemove', draw);
+            canvas.addEventListener('mouseup', stopDrawing);
+            canvas.addEventListener('mouseout', stopDrawing);
+
+            canvas.addEventListener('touchstart', function(e) {
+                e.preventDefault();
+                startDrawing(e);
+            });
+
+            canvas.addEventListener('touchmove', function(e) {
+                e.preventDefault();
+                draw(e);
+            });
+
+            canvas.addEventListener('touchend', stopDrawing);
+
+            clearCanvas();
+            connectWebSocket();
+        })();
+    </script>
+</body>
+</html>
