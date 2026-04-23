@@ -1,0 +1,696 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <iostream>
+#include <vector>
+#include <string>
+#include <sstream>
+#include <map>
+#include <set>
+#include <thread>
+#include <mutex>
+#include <atomic>
+#include <fstream>
+#include <cstdint>
+
+#pragma comment(lib, "ws2_32.lib")
+
+#define DEFAULT_PORT 8000
+#define BUFFER_SIZE 4096
+#define CANVAS_WIDTH 800
+#define CANVAS_HEIGHT 600
+#define DEFAULT_LINE_WIDTH 5
+
+class WebSocketFrame {
+public:
+    enum Opcode {
+        CONTINUATION = 0x0,
+        TEXT = 0x1,
+        BINARY = 0x2,
+        CLOSE = 0x8,
+        PING = 0x9,
+        PONG = 0xA
+    };
+
+    Opcode opcode;
+    bool fin;
+    bool masked;
+    uint64_t payloadLength;
+    uint32_t maskingKey;
+    std::vector<uint8_t> payload;
+
+    WebSocketFrame() : opcode(TEXT), fin(true), masked(false), payloadLength(0), maskingKey(0) {}
+
+    static WebSocketFrame createTextFrame(const std::string& text) {
+        WebSocketFrame frame;
+        frame.opcode = TEXT;
+        frame.fin = true;
+        frame.masked = false;
+        frame.payloadLength = text.size();
+        frame.payload.assign(text.begin(), text.end());
+        return frame;
+    }
+
+    static WebSocketFrame createCloseFrame() {
+        WebSocketFrame frame;
+        frame.opcode = CLOSE;
+        frame.fin = true;
+        frame.masked = false;
+        frame.payloadLength = 0;
+        return frame;
+    }
+
+    std::vector<uint8_t> serialize() const {
+        std::vector<uint8_t> frame;
+        
+        uint8_t firstByte = 0x00;
+        if (fin) firstByte |= 0x80;
+        firstByte |= (opcode & 0x0F);
+        frame.push_back(firstByte);
+
+        uint8_t secondByte = 0x00;
+        if (masked) secondByte |= 0x80;
+
+        if (payloadLength <= 125) {
+            secondByte |= static_cast<uint8_t>(payloadLength);
+            frame.push_back(secondByte);
+        } else if (payloadLength <= 0xFFFF) {
+            secondByte |= 126;
+            frame.push_back(secondByte);
+            frame.push_back(static_cast<uint8_t>((payloadLength >> 8) & 0xFF));
+            frame.push_back(static_cast<uint8_t>(payloadLength & 0xFF));
+        } else {
+            secondByte |= 127;
+            frame.push_back(secondByte);
+            for (int i = 7; i >= 0; --i) {
+                frame.push_back(static_cast<uint8_t>((payloadLength >> (i * 8)) & 0xFF));
+            }
+        }
+
+        if (masked) {
+            for (int i = 0; i < 4; ++i) {
+                frame.push_back(static_cast<uint8_t>((maskingKey >> (i * 8)) & 0xFF));
+            }
+        }
+
+        frame.insert(frame.end(), payload.begin(), payload.end());
+
+        return frame;
+    }
+
+    static bool parse(const std::vector<uint8_t>& data, WebSocketFrame& frame, size_t& bytesParsed) {
+        if (data.size() < 2) {
+            bytesParsed = 0;
+            return false;
+        }
+
+        frame.fin = (data[0] & 0x80) != 0;
+        frame.opcode = static_cast<Opcode>(data[0] & 0x0F);
+        frame.masked = (data[1] & 0x80) != 0;
+        uint8_t initialLength = data[1] & 0x7F;
+
+        size_t headerSize = 2;
+
+        if (initialLength == 126) {
+            if (data.size() < 4) {
+                bytesParsed = 0;
+                return false;
+            }
+            frame.payloadLength = (static_cast<uint16_t>(data[2]) << 8) | static_cast<uint16_t>(data[3]);
+            headerSize = 4;
+        } else if (initialLength == 127) {
+            if (data.size() < 10) {
+                bytesParsed = 0;
+                return false;
+            }
+            frame.payloadLength = 0;
+            for (int i = 0; i < 8; ++i) {
+                frame.payloadLength |= (static_cast<uint64_t>(data[2 + i]) << ((7 - i) * 8));
+            }
+            headerSize = 10;
+        } else {
+            frame.payloadLength = initialLength;
+        }
+
+        if (frame.masked) {
+            if (data.size() < headerSize + 4) {
+                bytesParsed = 0;
+                return false;
+            }
+            frame.maskingKey = 0;
+            for (int i = 0; i < 4; ++i) {
+                frame.maskingKey |= (static_cast<uint32_t>(data[headerSize + i]) << (i * 8));
+            }
+            headerSize += 4;
+        }
+
+        if (data.size() < headerSize + frame.payloadLength) {
+            bytesParsed = 0;
+            return false;
+        }
+
+        frame.payload.clear();
+        frame.payload.reserve(static_cast<size_t>(frame.payloadLength));
+
+        for (uint64_t i = 0; i < frame.payloadLength; ++i) {
+            uint8_t byte = data[headerSize + static_cast<size_t>(i)];
+            if (frame.masked) {
+                byte ^= static_cast<uint8_t>((frame.maskingKey >> ((i % 4) * 8)) & 0xFF);
+            }
+            frame.payload.push_back(byte);
+        }
+
+        bytesParsed = headerSize + static_cast<size_t>(frame.payloadLength);
+        return true;
+    }
+};
+
+struct DrawPoint {
+    int x;
+    int y;
+    int width;
+    unsigned int color;
+
+    DrawPoint(int x_, int y_, int width_, unsigned int color_)
+        : x(x_), y(y_), width(width_), color(color_) {}
+
+    std::string toJson() const {
+        std::stringstream ss;
+        ss << "{\"x\":" << x << ",\"y\":" << y << ",\"width\":" << width << ",\"color\":" << color << "}";
+        return ss.str();
+    }
+};
+
+class CanvasServer {
+private:
+    int port;
+    SOCKET serverSocket;
+    std::atomic<bool> running;
+    std::vector<SOCKET> clients;
+    std::mutex clientsMutex;
+    std::vector<DrawPoint> drawHistory;
+    std::mutex historyMutex;
+
+    std::string readFile(const std::string& filename) {
+        std::ifstream file(filename.c_str(), std::ios::in | std::ios::binary);
+        if (!file) {
+            return "";
+        }
+        std::string content;
+        file.seekg(0, std::ios::end);
+        content.resize(static_cast<size_t>(file.tellg()));
+        file.seekg(0, std::ios::beg);
+        file.read(&content[0], content.size());
+        file.close();
+        return content;
+    }
+
+    std::string getMimeType(const std::string& path) {
+        if (path.find(".html") != std::string::npos || path.find(".htm") != std::string::npos) {
+            return "text/html; charset=utf-8";
+        } else if (path.find(".js") != std::string::npos) {
+            return "application/javascript; charset=utf-8";
+        } else if (path.find(".css") != std::string::npos) {
+            return "text/css; charset=utf-8";
+        }
+        return "text/plain; charset=utf-8";
+    }
+
+    std::string buildHttpResponse(int statusCode, const std::string& statusText,
+                                    const std::string& contentType, const std::string& body) {
+        std::stringstream response;
+        response << "HTTP/1.1 " << statusCode << " " << statusText << "\r\n";
+        response << "Content-Type: " << contentType << "\r\n";
+        response << "Content-Length: " << body.size() << "\r\n";
+        response << "Connection: keep-alive\r\n";
+        response << "Access-Control-Allow-Origin: *\r\n";
+        response << "\r\n";
+        response << body;
+        return response.str();
+    }
+
+    bool isWebSocketUpgrade(const std::string& request) {
+        return request.find("Upgrade: websocket") != std::string::npos ||
+               request.find("Upgrade: WebSocket") != std::string::npos;
+    }
+
+    std::string computeWebSocketAccept(const std::string& key) {
+        std::string combined = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+        
+        HCRYPTPROV hProv = 0;
+        if (!CryptAcquireContextA(&hProv, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
+            return "";
+        }
+
+        HCRYPTHASH hHash = 0;
+        if (!CryptCreateHash(hProv, CALG_SHA1, 0, 0, &hHash)) {
+            CryptReleaseContext(hProv, 0);
+            return "";
+        }
+
+        if (!CryptHashData(hHash, reinterpret_cast<const BYTE*>(combined.c_str()), 
+                           static_cast<DWORD>(combined.length()), 0)) {
+            CryptDestroyHash(hHash);
+            CryptReleaseContext(hProv, 0);
+            return "";
+        }
+
+        DWORD hashLen = 20;
+        BYTE hashVal[20];
+        if (!CryptGetHashParam(hHash, HP_HASHVAL, hashVal, &hashLen, 0)) {
+            CryptDestroyHash(hHash);
+            CryptReleaseContext(hProv, 0);
+            return "";
+        }
+
+        CryptDestroyHash(hHash);
+        CryptReleaseContext(hProv, 0);
+
+        static const char* base64Chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string result;
+        int i = 0;
+        while (i < 20) {
+            uint32_t octetA = (i < 20) ? hashVal[i++] : 0;
+            uint32_t octetB = (i < 20) ? hashVal[i++] : 0;
+            uint32_t octetC = (i < 20) ? hashVal[i++] : 0;
+
+            uint32_t combined = (octetA << 16) | (octetB << 8) | octetC;
+
+            result += base64Chars[(combined >> 18) & 0x3F];
+            result += base64Chars[(combined >> 12) & 0x3F];
+            result += base64Chars[(combined >> 6) & 0x3F];
+            result += base64Chars[combined & 0x3F];
+        }
+
+        return result;
+    }
+
+    std::string buildWebSocketHandshake(const std::string& request) {
+        size_t keyPos = request.find("Sec-WebSocket-Key: ");
+        if (keyPos == std::string::npos) {
+            return "";
+        }
+
+        keyPos += 19;
+        size_t keyEnd = request.find("\r\n", keyPos);
+        if (keyEnd == std::string::npos) {
+            return "";
+        }
+
+        std::string key = request.substr(keyPos, keyEnd - keyPos);
+        std::string acceptKey = computeWebSocketAccept(key);
+
+        std::stringstream response;
+        response << "HTTP/1.1 101 Switching Protocols\r\n";
+        response << "Upgrade: websocket\r\n";
+        response << "Connection: Upgrade\r\n";
+        response << "Sec-WebSocket-Accept: " << acceptKey << "\r\n";
+        response << "\r\n";
+
+        return response.str();
+    }
+
+    void sendWebSocketFrame(SOCKET clientSocket, const WebSocketFrame& frame) {
+        std::vector<uint8_t> frameData = frame.serialize();
+        int totalSent = 0;
+        while (totalSent < static_cast<int>(frameData.size())) {
+            int sent = send(clientSocket, reinterpret_cast<const char*>(&frameData[totalSent]),
+                           static_cast<int>(frameData.size() - totalSent), 0);
+            if (sent == SOCKET_ERROR) {
+                break;
+            }
+            totalSent += sent;
+        }
+    }
+
+    std::string getHistoryJson() {
+        std::lock_guard<std::mutex> lock(historyMutex);
+        std::stringstream ss;
+        ss << "{\"type\":\"history\",\"points\":[";
+        for (size_t i = 0; i < drawHistory.size(); ++i) {
+            if (i > 0) ss << ",";
+            ss << drawHistory[i].toJson();
+        }
+        ss << "]}";
+        return ss.str();
+    }
+
+    void broadcastToAll(const std::string& message, SOCKET excludeSocket = INVALID_SOCKET) {
+        WebSocketFrame frame = WebSocketFrame::createTextFrame(message);
+        std::vector<uint8_t> frameData = frame.serialize();
+
+        std::lock_guard<std::mutex> lock(clientsMutex);
+        for (std::vector<SOCKET>::iterator it = clients.begin(); it != clients.end();) {
+            if (*it != excludeSocket) {
+                int totalSent = 0;
+                while (totalSent < static_cast<int>(frameData.size())) {
+                    int sent = send(*it, reinterpret_cast<const char*>(&frameData[totalSent]),
+                                   static_cast<int>(frameData.size() - totalSent), 0);
+                    if (sent == SOCKET_ERROR) {
+                        break;
+                    }
+                    totalSent += sent;
+                }
+                ++it;
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void handleWebSocketConnection(SOCKET clientSocket) {
+        std::cout << "WebSocket connection established\n";
+
+        {
+            std::lock_guard<std::mutex> lock(clientsMutex);
+            clients.push_back(clientSocket);
+        }
+
+        std::string historyMsg = getHistoryJson();
+        WebSocketFrame historyFrame = WebSocketFrame::createTextFrame(historyMsg);
+        sendWebSocketFrame(clientSocket, historyFrame);
+
+        std::vector<uint8_t> buffer;
+        buffer.reserve(BUFFER_SIZE);
+
+        while (running) {
+            char recvBuffer[BUFFER_SIZE];
+            int recvResult = recv(clientSocket, recvBuffer, BUFFER_SIZE, 0);
+            
+            if (recvResult <= 0) {
+                std::cout << "Client disconnected\n";
+                break;
+            }
+
+            buffer.insert(buffer.end(), recvBuffer, recvBuffer + recvResult);
+
+            while (!buffer.empty()) {
+                WebSocketFrame frame;
+                size_t bytesParsed = 0;
+
+                if (!WebSocketFrame::parse(buffer, frame, bytesParsed)) {
+                    break;
+                }
+
+                buffer.erase(buffer.begin(), buffer.begin() + bytesParsed);
+
+                if (frame.opcode == WebSocketFrame::CLOSE) {
+                    std::cout << "Client requested close\n";
+                    WebSocketFrame closeFrame = WebSocketFrame::createCloseFrame();
+                    sendWebSocketFrame(clientSocket, closeFrame);
+                    goto cleanup;
+                } else if (frame.opcode == WebSocketFrame::TEXT) {
+                    std::string message(frame.payload.begin(), frame.payload.end());
+                    std::cout << "Received: " << message << "\n";
+
+                    if (message.find("\"type\":\"draw\"") != std::string::npos) {
+                        int x = 0, y = 0, width = DEFAULT_LINE_WIDTH;
+                        unsigned int color = 0x000000;
+
+                        size_t xPos = message.find("\"x\":");
+                        if (xPos != std::string::npos) {
+                            xPos += 4;
+                            x = atoi(message.substr(xPos).c_str());
+                        }
+
+                        size_t yPos = message.find("\"y\":");
+                        if (yPos != std::string::npos) {
+                            yPos += 4;
+                            y = atoi(message.substr(yPos).c_str());
+                        }
+
+                        size_t wPos = message.find("\"width\":");
+                        if (wPos != std::string::npos) {
+                            wPos += 8;
+                            width = atoi(message.substr(wPos).c_str());
+                        }
+
+                        size_t cPos = message.find("\"color\":");
+                        if (cPos != std::string::npos) {
+                            cPos += 8;
+                            color = strtoul(message.substr(cPos).c_str(), NULL, 10);
+                        }
+
+                        DrawPoint point(x, y, width, color);
+                        
+                        {
+                            std::lock_guard<std::mutex> lock(historyMutex);
+                            drawHistory.push_back(point);
+                        }
+
+                        std::stringstream ss;
+                        ss << "{\"type\":\"draw\",\"x\":" << x << ",\"y\":" << y 
+                           << ",\"width\":" << width << ",\"color\":" << color << "}";
+                        
+                        broadcastToAll(ss.str(), clientSocket);
+                    } else if (message.find("\"type\":\"clear\"") != std::string::npos) {
+                        {
+                            std::lock_guard<std::mutex> lock(historyMutex);
+                            drawHistory.clear();
+                        }
+                        broadcastToAll("{\"type\":\"clear\"}", clientSocket);
+                    }
+                }
+            }
+        }
+
+cleanup:
+        {
+            std::lock_guard<std::mutex> lock(clientsMutex);
+            for (std::vector<SOCKET>::iterator it = clients.begin(); it != clients.end(); ++it) {
+                if (*it == clientSocket) {
+                    clients.erase(it);
+                    break;
+                }
+            }
+        }
+        closesocket(clientSocket);
+    }
+
+    void handleHttpRequest(SOCKET clientSocket, const std::string& request) {
+        std::cout << "HTTP Request:\n" << request << "\n";
+
+        size_t methodEnd = request.find(' ');
+        if (methodEnd == std::string::npos) {
+            std::string response = buildHttpResponse(400, "Bad Request", "text/plain", "Bad Request");
+            send(clientSocket, response.c_str(), static_cast<int>(response.size()), 0);
+            return;
+        }
+
+        std::string method = request.substr(0, methodEnd);
+        size_t pathStart = methodEnd + 1;
+        size_t pathEnd = request.find(' ', pathStart);
+        
+        if (pathEnd == std::string::npos) {
+            std::string response = buildHttpResponse(400, "Bad Request", "text/plain", "Bad Request");
+            send(clientSocket, response.c_str(), static_cast<int>(response.size()), 0);
+            return;
+        }
+
+        std::string path = request.substr(pathStart, pathEnd - pathStart);
+        
+        if (path == "/" || path == "") {
+            path = "/canvas.html";
+        }
+
+        if (path[0] == '/') {
+            path = path.substr(1);
+        }
+
+        if (isWebSocketUpgrade(request)) {
+            std::cout << "WebSocket upgrade request\n";
+            std::string handshake = buildWebSocketHandshake(request);
+            if (!handshake.empty()) {
+                send(clientSocket, handshake.c_str(), static_cast<int>(handshake.size()), 0);
+                handleWebSocketConnection(clientSocket);
+                return;
+            }
+        }
+
+        std::string content = readFile(path);
+        
+        if (content.empty()) {
+            std::string response = buildHttpResponse(404, "Not Found", "text/plain", "File Not Found");
+            send(clientSocket, response.c_str(), static_cast<int>(response.size()), 0);
+            return;
+        }
+
+        std::string mimeType = getMimeType(path);
+        std::string response = buildHttpResponse(200, "OK", mimeType, content);
+        
+        int totalSent = 0;
+        while (totalSent < static_cast<int>(response.size())) {
+            int sent = send(clientSocket, response.c_str() + totalSent,
+                           static_cast<int>(response.size() - totalSent), 0);
+            if (sent == SOCKET_ERROR) {
+                std::cerr << "Send failed: " << WSAGetLastError() << "\n";
+                break;
+            }
+            totalSent += sent;
+        }
+    }
+
+    void handleClient(SOCKET clientSocket) {
+        char buffer[BUFFER_SIZE];
+        std::string request;
+
+        while (running) {
+            int recvResult = recv(clientSocket, buffer, BUFFER_SIZE, 0);
+            
+            if (recvResult <= 0) {
+                break;
+            }
+
+            request.append(buffer, recvResult);
+
+            if (request.find("\r\n\r\n") != std::string::npos) {
+                handleHttpRequest(clientSocket, request);
+                request.clear();
+            }
+        }
+
+        closesocket(clientSocket);
+    }
+
+public:
+    CanvasServer(int port_ = DEFAULT_PORT) 
+        : port(port_), serverSocket(INVALID_SOCKET), running(false) {}
+
+    ~CanvasServer() {
+        stop();
+    }
+
+    bool start() {
+        WSADATA wsaData;
+        int result = WSAStartup(MAKEWORD(2, 2), &wsaData);
+        if (result != 0) {
+            std::cerr << "WSAStartup failed: " << result << "\n";
+            return false;
+        }
+
+        serverSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (serverSocket == INVALID_SOCKET) {
+            std::cerr << "socket failed: " << WSAGetLastError() << "\n";
+            WSACleanup();
+            return false;
+        }
+
+        int optval = 1;
+        setsockopt(serverSocket, SOL_SOCKET, SO_REUSEADDR, 
+                   reinterpret_cast<const char*>(&optval), sizeof(optval));
+
+        sockaddr_in service;
+        service.sin_family = AF_INET;
+        service.sin_addr.s_addr = INADDR_ANY;
+        service.sin_port = htons(port);
+
+        result = bind(serverSocket, reinterpret_cast<sockaddr*>(&service), sizeof(service));
+        if (result == SOCKET_ERROR) {
+            std::cerr << "bind failed: " << WSAGetLastError() << "\n";
+            closesocket(serverSocket);
+            WSACleanup();
+            return false;
+        }
+
+        result = listen(serverSocket, SOMAXCONN);
+        if (result == SOCKET_ERROR) {
+            std::cerr << "listen failed: " << WSAGetLastError() << "\n";
+            closesocket(serverSocket);
+            WSACleanup();
+            return false;
+        }
+
+        running = true;
+        std::cout << "Server started on port " << port << "\n";
+        std::cout << "Open http://localhost:" << port << " in your browser\n";
+        std::cout << "Press Ctrl+C to stop server\n\n";
+
+        while (running) {
+            fd_set readSet;
+            FD_ZERO(&readSet);
+            FD_SET(serverSocket, &readSet);
+
+            timeval timeout;
+            timeout.tv_sec = 1;
+            timeout.tv_usec = 0;
+
+            int selectResult = select(0, &readSet, NULL, NULL, &timeout);
+            
+            if (selectResult == SOCKET_ERROR) {
+                std::cerr << "select failed: " << WSAGetLastError() << "\n";
+                continue;
+            }
+
+            if (selectResult > 0 && FD_ISSET(serverSocket, &readSet)) {
+                SOCKET clientSocket = accept(serverSocket, NULL, NULL);
+                
+                if (clientSocket == INVALID_SOCKET) {
+                    std::cerr << "accept failed: " << WSAGetLastError() << "\n";
+                    continue;
+                }
+
+                std::cout << "New connection accepted\n";
+                
+                std::thread clientThread(&CanvasServer::handleClient, this, clientSocket);
+                clientThread.detach();
+            }
+        }
+
+        return true;
+    }
+
+    void stop() {
+        running = false;
+        
+        {
+            std::lock_guard<std::mutex> lock(clientsMutex);
+            for (size_t i = 0; i < clients.size(); ++i) {
+                closesocket(clients[i]);
+            }
+            clients.clear();
+        }
+
+        if (serverSocket != INVALID_SOCKET) {
+            closesocket(serverSocket);
+            serverSocket = INVALID_SOCKET;
+        }
+
+        WSACleanup();
+        std::cout << "Server stopped\n";
+    }
+};
+
+BOOL WINAPI ConsoleHandler(DWORD fdwCtrlType) {
+    switch (fdwCtrlType) {
+        case CTRL_C_EVENT:
+        case CTRL_CLOSE_EVENT:
+            std::cout << "\nShutting down server...\n";
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+int main() {
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCtrlHandler(ConsoleHandler, TRUE);
+
+    std::cout << "=====================================\n";
+    std::cout << "Shared Canvas Server\n";
+    std::cout << "=====================================\n\n";
+
+    int port = DEFAULT_PORT;
+    
+    CanvasServer server(port);
+    
+    if (!server.start()) {
+        std::cerr << "Failed to start server\n";
+        return 1;
+    }
+
+    return 0;
+}
