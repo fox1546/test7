@@ -11,11 +11,9 @@
 #include <sstream>
 #include <map>
 #include <set>
-#include <thread>
-#include <mutex>
-#include <atomic>
 #include <fstream>
 #include <cstdint>
+#include <process.h>
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -185,15 +183,20 @@ struct DrawPoint {
     }
 };
 
+struct ThreadParam {
+    void* server;
+    SOCKET socket;
+};
+
 class CanvasServer {
 private:
     int port;
     SOCKET serverSocket;
-    std::atomic<bool> running;
+    volatile bool running;
     std::vector<SOCKET> clients;
-    std::mutex clientsMutex;
+    CRITICAL_SECTION clientsMutex;
     std::vector<DrawPoint> drawHistory;
-    std::mutex historyMutex;
+    CRITICAL_SECTION historyMutex;
 
     std::string readFile(const std::string& filename) {
         std::ifstream file(filename.c_str(), std::ios::in | std::ios::binary);
@@ -278,12 +281,12 @@ private:
             uint32_t octetB = (i < 20) ? hashVal[i++] : 0;
             uint32_t octetC = (i < 20) ? hashVal[i++] : 0;
 
-            uint32_t combined = (octetA << 16) | (octetB << 8) | octetC;
+            uint32_t combinedVal = (octetA << 16) | (octetB << 8) | octetC;
 
-            result += base64Chars[(combined >> 18) & 0x3F];
-            result += base64Chars[(combined >> 12) & 0x3F];
-            result += base64Chars[(combined >> 6) & 0x3F];
-            result += base64Chars[combined & 0x3F];
+            result += base64Chars[(combinedVal >> 18) & 0x3F];
+            result += base64Chars[(combinedVal >> 12) & 0x3F];
+            result += base64Chars[(combinedVal >> 6) & 0x3F];
+            result += base64Chars[combinedVal & 0x3F];
         }
 
         return result;
@@ -328,7 +331,7 @@ private:
     }
 
     std::string getHistoryJson() {
-        std::lock_guard<std::mutex> lock(historyMutex);
+        EnterCriticalSection(&historyMutex);
         std::stringstream ss;
         ss << "{\"type\":\"history\",\"points\":[";
         for (size_t i = 0; i < drawHistory.size(); ++i) {
@@ -336,14 +339,16 @@ private:
             ss << drawHistory[i].toJson();
         }
         ss << "]}";
-        return ss.str();
+        std::string result = ss.str();
+        LeaveCriticalSection(&historyMutex);
+        return result;
     }
 
     void broadcastToAll(const std::string& message, SOCKET excludeSocket = INVALID_SOCKET) {
         WebSocketFrame frame = WebSocketFrame::createTextFrame(message);
         std::vector<uint8_t> frameData = frame.serialize();
 
-        std::lock_guard<std::mutex> lock(clientsMutex);
+        EnterCriticalSection(&clientsMutex);
         for (std::vector<SOCKET>::iterator it = clients.begin(); it != clients.end();) {
             if (*it != excludeSocket) {
                 int totalSent = 0;
@@ -360,15 +365,16 @@ private:
                 ++it;
             }
         }
+        LeaveCriticalSection(&clientsMutex);
     }
 
+public:
     void handleWebSocketConnection(SOCKET clientSocket) {
         std::cout << "WebSocket connection established\n";
 
-        {
-            std::lock_guard<std::mutex> lock(clientsMutex);
-            clients.push_back(clientSocket);
-        }
+        EnterCriticalSection(&clientsMutex);
+        clients.push_back(clientSocket);
+        LeaveCriticalSection(&clientsMutex);
 
         std::string historyMsg = getHistoryJson();
         WebSocketFrame historyFrame = WebSocketFrame::createTextFrame(historyMsg);
@@ -437,10 +443,9 @@ private:
 
                         DrawPoint point(x, y, width, color);
                         
-                        {
-                            std::lock_guard<std::mutex> lock(historyMutex);
-                            drawHistory.push_back(point);
-                        }
+                        EnterCriticalSection(&historyMutex);
+                        drawHistory.push_back(point);
+                        LeaveCriticalSection(&historyMutex);
 
                         std::stringstream ss;
                         ss << "{\"type\":\"draw\",\"x\":" << x << ",\"y\":" << y 
@@ -448,10 +453,9 @@ private:
                         
                         broadcastToAll(ss.str(), clientSocket);
                     } else if (message.find("\"type\":\"clear\"") != std::string::npos) {
-                        {
-                            std::lock_guard<std::mutex> lock(historyMutex);
-                            drawHistory.clear();
-                        }
+                        EnterCriticalSection(&historyMutex);
+                        drawHistory.clear();
+                        LeaveCriticalSection(&historyMutex);
                         broadcastToAll("{\"type\":\"clear\"}", clientSocket);
                     }
                 }
@@ -459,15 +463,14 @@ private:
         }
 
 cleanup:
-        {
-            std::lock_guard<std::mutex> lock(clientsMutex);
-            for (std::vector<SOCKET>::iterator it = clients.begin(); it != clients.end(); ++it) {
-                if (*it == clientSocket) {
-                    clients.erase(it);
-                    break;
-                }
+        EnterCriticalSection(&clientsMutex);
+        for (std::vector<SOCKET>::iterator it = clients.begin(); it != clients.end(); ++it) {
+            if (*it == clientSocket) {
+                clients.erase(it);
+                break;
             }
         }
+        LeaveCriticalSection(&clientsMutex);
         closesocket(clientSocket);
     }
 
@@ -558,10 +561,15 @@ cleanup:
 
 public:
     CanvasServer(int port_ = DEFAULT_PORT) 
-        : port(port_), serverSocket(INVALID_SOCKET), running(false) {}
+        : port(port_), serverSocket(INVALID_SOCKET), running(false) {
+        InitializeCriticalSection(&clientsMutex);
+        InitializeCriticalSection(&historyMutex);
+    }
 
     ~CanvasServer() {
         stop();
+        DeleteCriticalSection(&clientsMutex);
+        DeleteCriticalSection(&historyMutex);
     }
 
     bool start() {
@@ -635,24 +643,51 @@ public:
 
                 std::cout << "New connection accepted\n";
                 
-                std::thread clientThread(&CanvasServer::handleClient, this, clientSocket);
-                clientThread.detach();
+                ThreadParam* param = new ThreadParam();
+                param->server = this;
+                param->socket = clientSocket;
+
+                uintptr_t threadHandle = _beginthreadex(
+                    NULL,
+                    0,
+                    &CanvasServer::threadProc,
+                    param,
+                    0,
+                    NULL
+                );
+
+                if (threadHandle == 0) {
+                    std::cerr << "Failed to create thread\n";
+                    closesocket(clientSocket);
+                    delete param;
+                } else {
+                    CloseHandle(reinterpret_cast<HANDLE>(threadHandle));
+                }
             }
         }
 
         return true;
     }
 
+    static unsigned int __stdcall threadProc(void* param) {
+        ThreadParam* tp = static_cast<ThreadParam*>(param);
+        CanvasServer* server = static_cast<CanvasServer*>(tp->server);
+        SOCKET socket = tp->socket;
+        delete tp;
+        
+        server->handleClient(socket);
+        return 0;
+    }
+
     void stop() {
         running = false;
         
-        {
-            std::lock_guard<std::mutex> lock(clientsMutex);
-            for (size_t i = 0; i < clients.size(); ++i) {
-                closesocket(clients[i]);
-            }
-            clients.clear();
+        EnterCriticalSection(&clientsMutex);
+        for (size_t i = 0; i < clients.size(); ++i) {
+            closesocket(clients[i]);
         }
+        clients.clear();
+        LeaveCriticalSection(&clientsMutex);
 
         if (serverSocket != INVALID_SOCKET) {
             closesocket(serverSocket);
